@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { expect, test, vi } from "vitest";
-import type { Case, EntryCase, FileCase, OtioCase, TickCase } from "./time-contract-oracle.js";
+import type { Case, EntryCase, FileCase, FrameConversionCase, OtioCase, TickCase } from "./time-contract-oracle.js";
 
 const table = JSON.parse(readFileSync(new URL("../contracts/time-cases.json", import.meta.url), "utf8")) as {
+  frameConversionCases: FrameConversionCase[];
   cases: Case[]; entryCases: EntryCase[]; tickCases: TickCase[]; otioCases: OtioCase[]; fileClockCases: FileCase[];
 };
 
@@ -29,7 +30,7 @@ test("the oracle recomputes every table row with production modules unavailable"
     for (const name of exactNames) expect(() => Reflect.get(exact, name)).toThrow("production module called from the oracle");
     for (const name of rateNames) expect(() => Reflect.get(rate, name)).toThrow("production module called from the oracle");
 
-    const { oracle, oracleRefusal, entryOracle, tickOracle, otioOracle, fileOracle } = await import("./time-contract-oracle.js");
+    const { oracle, oracleRefusal, entryOracle, tickOracle, otioOracle, fileOracle, frameConversionOracle } = await import("./time-contract-oracle.js");
     let completed = 0;
     for (const row of table.cases) {
       if (row.refused) expect(oracleRefusal(row), row.id).toBe(row.refused);
@@ -52,7 +53,11 @@ test("the oracle recomputes every table row with production modules unavailable"
       expect(fileOracle(row), row.id).toEqual(row.refused ?? row.expected);
       completed++;
     }
-    const total = table.cases.length + table.entryCases.length + table.tickCases.length + table.otioCases.length + table.fileClockCases.length;
+    for (const row of table.frameConversionCases) {
+      expect(frameConversionOracle(row), row.id).toEqual(row.refused ?? row.expected);
+      completed++;
+    }
+    const total = table.frameConversionCases.length + table.cases.length + table.entryCases.length + table.tickCases.length + table.otioCases.length + table.fileClockCases.length;
     expect(completed).toBe(total);
     process.stdout.write(`independent oracle completed ${completed} of ${total}\n`);
   } finally {
