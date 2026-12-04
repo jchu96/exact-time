@@ -8,6 +8,11 @@ A video timestamp can fall between two frames. exact-time lets an editing panel,
 | --- | --- | --- |
 | Decimal seconds, as text | `snapDecimalSeconds(clock, seconds, rate, edge)` | `"start"` rounds up to the next boundary, `"end"` rounds down, and `"instant"` picks the frame containing the time. An exact boundary stays put. The edge is required. |
 | Whole milliseconds an editor wrote by rounding a frame start down | `fromPremiereMilliseconds(clock, ms, rate)` | Recovers the frame that wrote that value. A gap reports the neighboring frames. `toPremiereMilliseconds(time)` writes the value back. Both entries accept rates up to and including 1000 frames per second. |
+| A frame and the rounding rule to store with it | `toRuledMilliseconds(time, rule)` | Writes the floored frame start (`"floored-start"`) or the first whole millisecond inside the frame (`"first-inside"`). |
+| A millisecond value carrying its rule | `fromRuledMilliseconds(clock, value, rate)` | Recovers the frame that writes those milliseconds under the stored rule. |
+| Whole milliseconds written for a frame, with the rule unknown | `fromFrameMilliseconds(clock, ms, rate)` | Finds a frame start strictly less than 1 ms away. Reports a floored start, the first whole millisecond inside, or an exact boundary. |
+| A playhead instant in whole milliseconds | `fromMilliseconds(clock, ms, rate)` | Returns the frame containing the instant. Omitting the video rate preserves a millisecond source. |
+| A whole millisecond required to be an exact frame boundary (Node) | `fromBoundaryMilliseconds(clock, ms, rate)` or `exactMilliseconds(time)` | The reader requires an exact boundary. The writer returns `undefined` for a frame start between milliseconds. |
 | A whole frame count or a tick count on a frame boundary | `exactTime(clock, frames, rate)` or `fromTicks(clock, ticks, rate)` | Preserves the exact position. The tick grid has 254,016,000,000 ticks per second. |
 | A tick count anywhere within a frame | `fromContainingTicks(clock, ticks, rate)` | Returns the frame containing the tick, including its first tick, and requires whole ticks per frame. Omitting the rate selects the containing whole millisecond. |
 | A frame count and a known grid in ticks per frame | `ticksAtGrid(frames, grid)` | Multiplies the unsigned frame count by the positive ticks-per-frame count and returns the exact tick count as a decimal string. |
@@ -16,6 +21,20 @@ A video timestamp can fall between two frames. exact-time lets an editing panel,
 Pass counts as decimal strings and choose the clock the value belongs to (`source`, `reel` or `timeline`). A range is empty when its selected start is at or beyond its selected end.
 
 **At 24000/1001 fps**, frame 300 starts at 12.5125 seconds. An editor writes it as 12512 whole milliseconds. Reading `"12512"` with `fromPremiereMilliseconds` returns frame 300. Given `"12.512"` as decimal seconds instead, the instant is still in frame 299, and a range starting there begins at frame 300.
+
+## Store a frame in whole milliseconds
+
+The ruled writer and reader accept rates through 1000 fps. Store both fields together. The milliseconds must be unpadded whole-number text, and the rule must be either `"floored-start"` or `"first-inside"`. The reader refuses a value that no frame writes under its rule.
+
+```js
+const rate = { num: 24000, den: 1001 };
+const frame = exactTime("timeline", "300", rate);
+const saved = toRuledMilliseconds(frame, "first-inside"); // { milliseconds: "12513", rule: "first-inside" }
+fromRuledMilliseconds("timeline", saved, rate).frames;   // 300n
+fromFrameMilliseconds("timeline", "12512", rate).rule;   // "floored-start", also frame 300
+```
+
+The bare reader accepts rates through 500 fps, where at most one start can qualify. It reports `"exact"` when the frame starts on the supplied millisecond.
 
 ## Read and write a timeline time or range
 
@@ -73,6 +92,18 @@ fromOtioFileTime("source", wire);                 // { clock: "source", count: "
 ```
 
 An exact boundary stays on the same frame for every edge. A fractional tick raises `INEXACT`. The OTIO file-time writer accepts counts and timescales up to 9,007,199,254,740,991 and raises `UNREPRESENTABLE` above that limit.
+
+## Convert between sample counts and frames
+
+A sample count at a whole rate is `fileTime(clock, samples, rate)`, with the sample count and samples per second supplied as decimal strings. Pass an edge to `snapFileTime` to get the selected frame and the signed distance from the input to its start. The movement is a reduced fraction of a second. To recover a whole count at a chosen timescale, pass the frame to `framesToFileTime`.
+
+```js
+const audio = fileTime("source", "2001", "48000");
+const frame = snapFileTime(audio, { num: 24, den: 1 }, "end");
+frame.frames;   // 1n
+frame.movement; // { numerator: -1n, denominator: 48000n }
+framesToFileTime(frame, "48000"); // { clock: "source", count: "2000", timescale: "48000" }
+```
 
 ## Use as a dependency
 
@@ -138,11 +169,11 @@ Read `error.code` in JavaScript and ExtendScript or `exc.code` in Python to dist
 | Code | Meaning |
 | --- | --- |
 | `NOT_ON_FRAME_BOUNDARY` | The requested exact position falls between frame boundaries. |
-| `INEXACT` | The file-clock position falls between whole ticks, or between frames when an exact conversion was requested. |
-| `INVALID_RATE` | The rate or rate specification is invalid, ambiguous or unsupported for the conversion. |
+| `INEXACT` | The file-clock position falls between whole ticks or exact frame boundaries, or a frame start falls between whole file counts. |
+| `INVALID_RATE` | The rate or rate specification is invalid, ambiguous or unsupported for the conversion. Ruled milliseconds accept up to 1000 fps and the bare frame reader accepts up to 500 fps. |
 | `INVALID_TIMECODE` | The label, separator, frame field or explicit drop-frame choice is invalid or missing. |
-| `UNREPRESENTABLE` | The requested representation is unavailable, such as fractional ticks per frame or a millisecond that no frame writes. |
-| `INVALID_INPUT` | Another input requirement failed, such as the clock, count syntax, grid size or frame edge. |
+| `UNREPRESENTABLE` | The requested representation is unavailable, such as fractional ticks per frame or a millisecond that no frame writes under the chosen rule. The bare reader also uses this code when no frame start is strictly less than 1 ms away. |
+| `INVALID_INPUT` | Another input requirement failed, such as the clock, count syntax, grid size, video-frame unit, frame edge or ruled value shape. |
 
 ## Limits
 
@@ -157,7 +188,7 @@ npm ci
 npm run check
 ```
 
-The suite checks clock types, the independent oracle, and all 174 contract rows against both Node builds, Python and the ES3 file. The ES3 tests use Node’s VM. The table and the two design records explain the conversion rules. [Case table](contracts/time-cases.json) · [Exact frames](docs/adr/0027-exact-rational-frame-times.md) · [Choosing a frame](docs/adr/0028-time-to-frame.md)
+The suite checks clock types, the independent oracle, and all 279 contract rows against both Node builds, Python and the ES3 file. The ES3 tests use Node’s VM. The table and the two design records explain the conversion rules. [Case table](contracts/time-cases.json) · [Exact frames](docs/adr/0027-exact-rational-frame-times.md) · [Choosing a frame](docs/adr/0028-time-to-frame.md)
 
 Run `npm run release` to rebuild the standalone files, dependency tarball and their `SHA256SUMS` manifest in `dist/`. A matching version tag such as `v0.1.5` attaches those files to a GitHub release after the test matrix passes.
 
