@@ -73,6 +73,37 @@ def run_file(row):
     return wire
 
 
+def run_frame_conversion(row):
+    op, args = row['op'], list(row['args'])
+    if op in ('framesToFileTime', 'toRuledMilliseconds'):
+        time = args[0]
+        args[0] = (t.fromMilliseconds(time['clock'], time['frames']) if time['unit'] == 'millisecond'
+                   else t.exactTime(time['clock'], time['frames'], time['rate']))
+    result = getattr(t, op)(*args)
+    if 'frames' in result:
+        result = dict(result, frames=str(result['frames']))
+    if 'movement' in result:
+        result['movement'] = {key: str(value) for key, value in result['movement'].items()}
+    return result
+
+
+def check_millisecond_round_trips():
+    for num, den in [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (50, 1), (60000, 1001)]:
+        rate = dict(num=num, den=den)
+        for frame in range(20000):
+            time = t.exactTime('timeline', str(frame), rate)
+            lower, remainder = divmod(frame * 1000 * den, num)
+            for rule in ('floored-start', 'first-inside'):
+                value = t.toRuledMilliseconds(time, rule)
+                ms = lower + (rule == 'first-inside' and remainder != 0)
+                assert value == dict(milliseconds=str(ms), rule=rule)
+                if rule == 'floored-start':
+                    assert value['milliseconds'] == t.toPremiereMilliseconds(time)
+                assert t.fromRuledMilliseconds('timeline', value, rate) == time
+                assert t.fromFrameMilliseconds('timeline', str(ms), rate) == dict(time, rule=rule if remainder else 'exact')
+    print('Millisecond round trips: six rates, frames 0..19999')
+
+
 def run_otio(row):
     clock = row['clock']
     if row['op'] == 'toOtioFileTime':
@@ -148,14 +179,15 @@ def run_table(override=None):
             assert got == c.get('expected'), f"MISS {c['id']}: {got}"
         entry_count += 1
     assert (legacy_count, entry_count) == (66, 33), 'MISS T8: entry rows not run'
+    conversion_count = check_rows(table['frameConversionCases'], run_frame_conversion)
     tick_count = check_rows(table['tickCases'], run_tick)
     otio_count = check_rows(table['otioCases'], run_otio)
     file_count = check_rows(table['fileClockCases'], run_file)
     assert tick_count == 8, 'tick rows run'
     assert otio_count == 32, 'OTIO rows run'
     assert file_count == 35, 'file-clock rows run'
-    print(f'PYTHON TABLE OK: {legacy_count + entry_count + tick_count + otio_count + file_count} cases and available inverses '
-          f'(66 legacy + 33 entry + {tick_count} tick + {otio_count} OTIO + {file_count} file-clock)')
+    print(f'PYTHON TABLE OK: {legacy_count + entry_count + tick_count + otio_count + file_count + conversion_count} cases and available inverses '
+          f'(66 legacy + 33 entry + {tick_count} tick + {otio_count} OTIO + {file_count} file-clock + {conversion_count} frame conversion)')
 
 
 def main():
@@ -173,6 +205,7 @@ def main():
             else:
                 raise AssertionError('MISS T12: repository contract unavailable')
     run_table(override)
+    check_millisecond_round_trips()
     rate = dict(num=25, den=1)
     try:
         t.snapDecimalSeconds('source', '1', rate)

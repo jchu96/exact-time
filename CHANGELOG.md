@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A frame can be stored in whole milliseconds together with the rule used to round its start. Read it back with that rule, or read a bare millisecond and find out which rule fits.
+- Snapping a sample count to a frame now has an entry that reports how far the position moved. A frame can also be written as a whole count at a chosen file timescale.
+
 ## 0.1.5
 
 - Added `toOtioTime` and `toOtioRange` to Python and ExtendScript, matching the existing Node writers.

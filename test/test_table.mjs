@@ -3,6 +3,7 @@ import {readFileSync} from 'node:fs';
 import {execFileSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import vm from 'node:vm';
+import {frameConversionArgs} from './frame-conversion-args.mjs';
 import * as nodeTime from '../dist/exact-time.mjs';
 const here = name => fileURLToPath(new URL(name, import.meta.url));
 const es = process.argv.includes('--es3');
@@ -124,6 +125,11 @@ function checkRows(rows, run) {
   }
   return rows.length;
 }
+function runFrameConversion({op, args}) {
+  const result = t[op](...frameConversionArgs(t, op, args));
+  return JSON.parse(JSON.stringify(result, (_, value) => typeof value === 'bigint' ? String(value) : value));
+}
+const conversionCount = checkRows(table.frameConversionCases, runFrameConversion);
 const tickCount = checkRows(table.tickCases, runTick);
 const otioCount = checkRows(table.otioCases, runOtio);
 const fileCount = checkRows(table.fileClockCases, runFile);
@@ -133,4 +139,46 @@ assert.equal(fileCount, 35, 'file-clock rows run');
 const rate = {num:25, den:1};
 assert.throws(() => t.snapDecimalSeconds('source', '1', rate), /frame edge is required/, 'MISS T6: default edge accepted');
 assert.equal(String(t.snapDecimalSeconds('source', '0.039999999999999999999', rate, 'end').frames), '0', 'MISS T9: decimal lost a digit');
-console.log(`${cjs ? 'COMMONJS' : es ? 'EXTENDSCRIPT' : 'ES MODULE'} TABLE OK: ${legacyCount + entryCount + tickCount + otioCount + fileCount} cases and available inverses (66 legacy + 33 entry + ${tickCount} tick + ${otioCount} OTIO + ${fileCount} file-clock)`);
+console.log(`${cjs ? 'COMMONJS' : es ? 'EXTENDSCRIPT' : 'ES MODULE'} TABLE OK: ${legacyCount + entryCount + tickCount + otioCount + fileCount + conversionCount} cases and available inverses (66 legacy + 33 entry + ${tickCount} tick + ${otioCount} OTIO + ${fileCount} file-clock + ${conversionCount} frame conversion)`);
+
+// Exercise 20,000 frames per rate in Node. ES3 uses decimal-string arithmetic
+// in the VM and covers frames 0 through 199, including multiple exact boundaries.
+if (!cjs) {
+  const started = Date.now();
+  const limit = es ? 200 : 20000;
+  for (const [num, den] of [[24000,1001], [24,1], [25,1], [30000,1001], [50,1], [60000,1001]]) {
+    const rate = {num, den};
+    for (let frame = 0; frame < limit; frame++) {
+      const time = t.exactTime('timeline', String(frame), rate);
+      const start = frame * 1000 * den; // Safe integers over this range.
+      for (const rule of ['floored-start', 'first-inside']) {
+        const value = t.toRuledMilliseconds(time, rule);
+        const ms = (rule === 'floored-start' ? Math.floor : Math.ceil)(start / num);
+        assert.equal(value.milliseconds, String(ms));
+        assert.equal(value.rule, rule);
+        if (rule === 'floored-start') assert.equal(value.milliseconds, t.toPremiereMilliseconds(time));
+        assert.equal(t.fromRuledMilliseconds('timeline', value, rate).frames, time.frames);
+        const read = t.fromFrameMilliseconds('timeline', value.milliseconds, rate);
+        assert.equal(read.frames, time.frames);
+        assert.equal(read.rule, start % num === 0 ? 'exact' : rule);
+      }
+    }
+  }
+  console.log(`Millisecond round trips: six rates, frames 0..${limit - 1}, ${Date.now() - started} ms`);
+}
+
+// A whole sample count recurs at these frame intervals. Check every residue
+// twice at each rate, including the first frame past each exact boundary.
+for (const [num, den, at48k, at8k] of [
+  [24000,1001,1,3], [24,1,1,3], [25,1,1,1], [30000,1001,5,15], [50,1,1,1], [60000,1001,5,15],
+]) {
+  const rate = {num, den};
+  for (const [scale, period] of [[48000, at48k], [8000, at8k]]) {
+    for (let frame = 0; frame <= 2 * period; frame++) {
+      const time = t.exactTime('source', String(frame), rate);
+      const write = () => t.framesToFileTime(time, String(scale));
+      if (frame % period) assert.throws(write, {code:'INEXACT'});
+      else assert.equal(t.fileTimeToFrames(write(), rate).frames, time.frames);
+    }
+  }
+}

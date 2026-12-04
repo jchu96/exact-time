@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { expect, test } from 'vitest';
+import { frameConversionArgs } from './frame-conversion-args.mjs';
 import * as esm from '../dist/exact-time.mjs';
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
@@ -20,7 +21,7 @@ const otioRange = (start_time, duration) => ({ OTIO_SCHEMA: 'TimeRange.1', start
 // A JSON exponent outside binary64's range reaches each reader as infinity.
 const overflow = JSON.rawJSON('1e400');
 const nextDoubleAboveFilmRate = 23.97602397602398;
-const { fileClockCases } = JSON.parse(readFileSync(new URL('../contracts/time-cases.json', import.meta.url), 'utf8'));
+const { fileClockCases, frameConversionCases } = JSON.parse(readFileSync(new URL('../contracts/time-cases.json', import.meta.url), 'utf8'));
 const fileRefusals = fileClockCases.filter(row => row.refused).map(row => {
   const position = { clock: row.clock, count: row.count, timescale: row.timescale };
   let args = [position];
@@ -31,6 +32,7 @@ const fileRefusals = fileClockCases.filter(row => row.refused).map(row => {
 });
 const wire = JSON.stringify([
   ...fileRefusals,
+  ...frameConversionCases.filter(row => row.refused).map(row => [row.op, row.args, row.refused]),
   ...[23.976, 23.98, 29.97, 59.94, nextDoubleAboveFilmRate, 0, -24, 14.985014985014985, 9007199254740992, overflow, '24', true].map(rate =>
     ['fromOtioTime', ['source', otioTime(0, rate)], 'INVALID_RATE']),
   ...[-8631368.631368631, 0.5, -1, overflow, '1', true].map(value =>
@@ -85,6 +87,10 @@ for name, args, expected in json.load(sys.stdin):
     try:
         if name in ('renderExactTimecode', 'toOtioTime'):
             args = [exact_time.exactTime(*args[0])]
+        if name in ('toRuledMilliseconds', 'framesToFileTime'):
+            time = args[0]
+            args[0] = (exact_time.fromMilliseconds(time['clock'], time['frames']) if time['unit'] == 'millisecond'
+                       else exact_time.exactTime(time['clock'], time['frames'], time['rate']))
         if name == 'toOtioRange':
             args = [dict(start=exact_time.exactTime(*args[0]), duration=exact_time.exactTime(*args[1]))]
         if name == 'mediaClockSchema.parse':
@@ -129,7 +135,7 @@ const pythonOnly = [
 // These exports exist only in the TypeScript declarations.
 const typesOnly = [
   'ApproximateTime', 'DecimalFrameTime', 'ExactRange', 'ExactTime', 'FrameEdge', 'FrameRate',
-  'FileTime', 'MediaClock', 'SnappedTime', 'TimecodeSpec',
+  'FileTime', 'MediaClock', 'MillisecondRule', 'RuledMilliseconds', 'SnappedTime', 'TimecodeSpec',
 ];
 
 test('OTIO times and ranges round trip through every reader at ten named rates, 120/1 and explicit 15000/1001', () => {
@@ -218,7 +224,7 @@ test.each(probes.map(([name, args, expected], i) => [name, args, expected, pytho
   'refusals match for %s(%j) → %s', (name, args, expected, pythonRefusal) => {
     const refusal = name === 'mediaClockSchema.parse' ? { code: expected, message: clockRefusal } : { code: expected };
     for (const [form, api] of [['CommonJS', cjs], ['ES module', esm], ['ES3', panel]]) {
-      let callArgs = args;
+      let callArgs = frameConversionArgs(api, name, args);
       if (name === 'renderExactTimecode' || name === 'toOtioTime') callArgs = [api.exactTime(...args[0])];
       if (name === 'toOtioRange') callArgs = [{ start: api.exactTime(...args[0]), duration: api.exactTime(...args[1]) }];
       const parse = name === 'mediaClockSchema.parse' ? api.mediaClockSchema.parse : api[name];

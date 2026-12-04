@@ -275,3 +275,79 @@ export function otioOracle(row: OtioCase) {
   if (row.op === "fromOtioTime") return time(row.input);
   return { start: time(row.input.start_time), duration: time(row.input.duration) };
 }
+
+type Rate = { num: number; den: number };
+type Frame = { clock: string; frames: string; unit: string; rate: Rate };
+export type FrameConversionCase = { id: string; expected?: unknown; refused?: string } & (
+  | { op: "toRuledMilliseconds"; args: [Frame, string] }
+  | { op: "fromRuledMilliseconds"; args: [string, { milliseconds?: unknown; rule?: unknown } | null, Rate] }
+  | { op: "fromFrameMilliseconds"; args: [string, string, Rate] }
+  | { op: "framesToFileTime"; args: [Frame, string] }
+  | { op: "snapFileTime"; args: [FilePositionRow, Rate, string?] }
+  | { op: "fileTimeToFrames"; args: [FilePositionRow, Rate, string?] }
+);
+
+function knownRule(rule: unknown) {
+  return rule === "floored-start" || rule === "first-inside";
+}
+
+function wholeText(value: unknown): value is string {
+  return typeof value === "string" && value.trim() === value && /^(0|[1-9][0-9]*)$/.test(value);
+}
+
+// Locate adjacent boundaries by binary search. Classify them by their signed
+// distance from the input, without using either production reader's inverse.
+export function frameConversionOracle(row: FrameConversionCase) {
+  if (row.op === "toRuledMilliseconds" || row.op === "framesToFileTime") {
+    const [frame, option] = row.args;
+    if (frame.unit !== "video-frame") return "INVALID_INPUT";
+    const { num, den } = rateParts(frame);
+    const start = BigInt(frame.frames) * den;
+    if (row.op === "framesToFileTime") {
+      if (!wholeText(option) || option === "0") return "INVALID_INPUT";
+      const count = containingUnit(start * BigInt(option), num);
+      return count.onBoundary ? { clock: frame.clock, count: String(count.lower), timescale: option } : "INEXACT";
+    }
+    if (!knownRule(option)) return "INVALID_INPUT";
+    if (num > 1000n * den) return "INVALID_RATE";
+    const ms = containingUnit(start * 1000n, num);
+    return { milliseconds: String(ms.lower + (option === "first-inside" && !ms.onBoundary ? 1n : 0n)), rule: option };
+  }
+  if (row.op === "snapFileTime" || row.op === "fileTimeToFrames") {
+    const [position, rate, edge] = row.args;
+    if (row.op === "snapFileTime" && edge === undefined) return "INVALID_INPUT";
+    const selected = fileOracle({ ...position, id: row.id, op: "fileTimeToFrames", rate, edge });
+    if (row.op === "fileTimeToFrames" || typeof selected === "string") return selected;
+    if (!selected || !("frames" in selected)) throw new Error(row.id);
+    const { num, den } = rateParts({ rate });
+    const scale = BigInt(position.timescale);
+    const delta = BigInt(selected.frames!) * den * scale - BigInt(position.count) * num;
+    const denominator = num * scale;
+    let a = delta < 0n ? -delta : delta, b = denominator;
+    while (b) [a, b] = [b, a % b];
+    return { ...selected, edge, moved: delta !== 0n,
+      movement: { numerator: String(delta / a), denominator: String(denominator / a) } };
+  }
+  const [clock, value, rate] = row.args;
+  const { num, den } = rateParts({ rate });
+  let ms: unknown = value, rule: unknown;
+  if (row.op === "fromRuledMilliseconds") {
+    const pair = row.args[1];
+    if (!pair || Object.keys(pair).length !== 2 || !knownRule(pair.rule)) return "INVALID_INPUT";
+    ms = pair.milliseconds;
+    rule = pair.rule;
+  }
+  if (!wholeText(ms)) return "INVALID_INPUT";
+  if (num > (rule ? 1000n : 500n) * den) return "INVALID_RATE";
+  const instant = BigInt(ms) * num, step = 1000n * den;
+  const { lower } = containingUnit(instant, step);
+  for (const candidate of [lower, lower + 1n]) {
+    const distance = candidate * step - instant;
+    if (distance <= -num || distance >= num) continue;
+    const side = distance === 0n ? "exact" : distance > 0n ? "floored-start" : "first-inside";
+    const frame = { clock, frames: String(candidate), rate: { num: Number(num), den: Number(den) }, unit: "video-frame" };
+    if (!rule) return { ...frame, rule: side };
+    if (side === "exact" || side === rule) return frame;
+  }
+  return "UNREPRESENTABLE";
+}
