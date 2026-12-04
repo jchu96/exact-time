@@ -340,3 +340,67 @@ export function toPremiereMilliseconds(time: ExactTime): string {
   const scale = premiereFrameScale(time.rate);
   return String(time.frames * scale / BigInt(time.rate.num));
 }
+
+export type MillisecondRule = "floored-start" | "first-inside";
+export type RuledMilliseconds = Readonly<{ milliseconds: string; rule: MillisecondRule }>;
+
+function isMillisecondRule(rule: unknown): rule is MillisecondRule {
+  return rule === "floored-start" || rule === "first-inside";
+}
+
+export function toRuledMilliseconds(time: ExactTime, rule: MillisecondRule): RuledMilliseconds {
+  if (!isMillisecondRule(rule)) refuse("INVALID_INPUT", "Expected a floored-start or first-inside rule.");
+  if (time?.unit !== "video-frame") refuse("INVALID_INPUT", "Expected an exact video frame.");
+  const start = time.frames * premiereFrameScale(time.rate);
+  const num = BigInt(time.rate.num);
+  return { milliseconds: String(rule === "floored-start" ? start / num : ceilQuotient(start, num)), rule };
+}
+
+function readFrameMillisecond<C extends MediaClock>(clock: C, ms: string, rate: FrameRate, rule?: MillisecondRule) {
+  const value = natural(ms);
+  const reduced = normalizedRate(rate);
+  const num = BigInt(reduced.num);
+  const step = rule ? premiereFrameScale(reduced) : 1000n * BigInt(reduced.den);
+  if (!rule && num * 2n > step) refuse("INVALID_RATE", "A bare frame millisecond requires at most 500 fps.");
+  // Distances to the surrounding starts, measured in units of 1/num milliseconds.
+  const instant = value * num, lower = instant / step, after = instant % step;
+  let frames = lower, side: MillisecondRule | "exact";
+  if (after === 0n) side = "exact";
+  else if (rule !== "floored-start" && after < num) side = "first-inside";
+  else if (rule !== "first-inside" && step - after < num) {
+    side = "floored-start";
+    frames++;
+  } else return refuse("UNREPRESENTABLE", "No frame start matches this millisecond under the requested rule.");
+  return { time: makeTime(clock, frames, reduced, "video-frame"), rule: side };
+}
+
+export function fromRuledMilliseconds<C extends MediaClock>(clock: C, value: unknown, rate: FrameRate): ExactTime<C> {
+  const pair = value as Partial<Record<keyof RuledMilliseconds, unknown>> | null;
+  if (!pair || typeof pair !== "object" || Reflect.ownKeys(pair).length !== 2 ||
+      !Object.hasOwn(pair, "milliseconds") || typeof pair.milliseconds !== "string" ||
+      !Object.hasOwn(pair, "rule") || !isMillisecondRule(pair.rule))
+    refuse("INVALID_INPUT", "Expected exactly milliseconds as whole-number text and a known rule.");
+  return readFrameMillisecond(clock, pair.milliseconds, rate, pair.rule).time;
+}
+
+export function fromFrameMilliseconds<C extends MediaClock>(clock: C, ms: string, rate: FrameRate) {
+  const { time, rule } = readFrameMillisecond(clock, ms, rate);
+  return Object.freeze({ ...time, rule });
+}
+
+export function snapFileTime<C extends MediaClock>(position: FileTime<C>, rate: FrameRate, edge: FrameEdge) {
+  if (edge !== "start" && edge !== "end" && edge !== "instant") refuse("INVALID_INPUT", "Expected a start, end or instant edge.");
+  const time = fileTimeToFrames(position, rate, edge);
+  const scale = BigInt(position.timescale), num = BigInt(time.rate.num);
+  const delta = time.frames * BigInt(time.rate.den) * scale - BigInt(position.count) * num;
+  return Object.freeze({ ...time, edge, moved: delta !== 0n, movement: reducedFraction(delta, scale * num) });
+}
+
+export function framesToFileTime<C extends MediaClock>(time: ExactTime<C>, timescale: string): FileTime<C> {
+  if (time?.unit !== "video-frame") refuse("INVALID_INPUT", "Expected an exact video frame.");
+  const scale = natural(timescale);
+  if (!scale) refuse("INVALID_INPUT", "The file timescale must be positive.");
+  const count = time.frames * BigInt(time.rate.den) * scale, num = BigInt(time.rate.num);
+  if (count % num) refuse("INEXACT", "Frame start falls between whole file counts.");
+  return fileTime(time.clock, String(count / num), timescale);
+}

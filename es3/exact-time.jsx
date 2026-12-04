@@ -179,6 +179,53 @@ var ExactTime = (function () {
             entryRefused('INVALID_INPUT', 'Premiere milliseconds require an exact video frame at a declared video rate.');
         return div(mul(time.frames, premiereScale(time.rate)), String(time.rate.num));
     }
+    function knownMillisecondRule(rule) {
+        return rule === 'floored-start' || rule === 'first-inside';
+    }
+    function toRuledMilliseconds(time, rule) {
+        if (!knownMillisecondRule(rule)) entryRefused('INVALID_INPUT', 'Expected a floored-start or first-inside rule.');
+        if (!time || time.unit !== 'video-frame') entryRefused('INVALID_INPUT', 'Expected an exact video frame.');
+        var parts = divmod(mul(time.frames, premiereScale(time.rate)), String(time.rate.num));
+        var ms = parts[0];
+        if (rule === 'first-inside' && parts[1] !== '0') ms = add(ms, '1');
+        return {milliseconds:ms, rule:rule};
+    }
+    function readFrameMillisecond(clock, ms, rate, rule) {
+        natural(ms);
+        rate = entryRate(rate);
+        var num = String(rate.num), step = rule ? premiereScale(rate) : mul('1000', String(rate.den));
+        if (!rule && cmp(add(num, num), step) > 0)
+            entryRefused('INVALID_RATE', 'A bare frame millisecond requires at most 500 fps.');
+        var parts = divmod(mul(ms, num), step), frame = parts[0], after = parts[1], side;
+        if (after === '0') side = 'exact';
+        else if (rule !== 'floored-start' && cmp(after, num) < 0) side = 'first-inside';
+        else if (rule !== 'first-inside' && cmp(sub(step, after), num) < 0) {
+            side = 'floored-start';
+            frame = add(frame, '1');
+        } else entryRefused('UNREPRESENTABLE', 'No frame start matches this millisecond under the requested rule.');
+        return {time:entryFrame(clock, frame, rate), rule:side};
+    }
+    function isRuledValue(value) {
+        var own = Object.prototype.hasOwnProperty, key;
+        if (!value || typeof value !== 'object' || !own.call(value, 'milliseconds') ||
+            !own.call(value, 'rule') || !knownMillisecondRule(value.rule)) return false;
+        if (Object.prototype.toString.call(value) !== '[object Object]') return false;
+        if (typeof Reflect !== 'undefined' && typeof Reflect.ownKeys === 'function')
+            return Reflect.ownKeys(value).length === 2;
+        for (key in value) {
+            if (own.call(value, key) && key !== 'milliseconds' && key !== 'rule') return false;
+        }
+        return true;
+    }
+    function fromRuledMilliseconds(clock, value, rate) {
+        if (!isRuledValue(value)) entryRefused('INVALID_INPUT', 'Expected exactly milliseconds as whole-number text and a known rule.');
+        return readFrameMillisecond(clock, value.milliseconds, rate, value.rule).time;
+    }
+    function fromFrameMilliseconds(clock, ms, rate) {
+        var read = readFrameMillisecond(clock, ms, rate);
+        read.time.rule = read.rule;
+        return read.time;
+    }
     function nominalRate(time, dropFrame) {
         if (time.unit !== 'video-frame') fail('INVALID_INPUT', 'Timecode requires a declared video rate.');
         if (typeof dropFrame !== 'boolean') fail('INVALID_TIMECODE', 'Drop-frame must be stated.');
@@ -266,6 +313,26 @@ var ExactTime = (function () {
         var frames = edge === 'start' && parts[1] !== '0' ? add(parts[0], '1') : parts[0];
         return makeTime(time.clock, frames, rate, 'video-frame');
     }
+    function snapFileTime(position, rate, edge) {
+        if (edge !== 'start' && edge !== 'end' && edge !== 'instant')
+            entryRefused('INVALID_INPUT', 'Expected a start, end or instant edge.');
+        var time = fileTimeToFrames(position, rate, edge), num = String(time.rate.num);
+        var start = mul(time.frames, mul(String(time.rate.den), position.timescale));
+        var asked = mul(position.count, num), negative = cmp(start, asked) < 0;
+        var distance = negative ? sub(asked, start) : sub(start, asked);
+        var denominator = mul(position.timescale, num), common = gcd(distance, denominator);
+        time.edge = edge;
+        time.moved = distance !== '0';
+        time.movement = {numerator:(negative ? '-' : '') + div(distance, common), denominator:div(denominator, common)};
+        return time;
+    }
+    function framesToFileTime(time, timescale) {
+        if (!time || time.unit !== 'video-frame') entryRefused('INVALID_INPUT', 'Expected an exact video frame.');
+        if (natural(timescale) === '0') entryRefused('INVALID_INPUT', 'The file timescale must be positive.');
+        var parts = divmod(mul(time.frames, mul(String(time.rate.den), timescale)), String(time.rate.num));
+        if (parts[1] !== '0') entryRefused('INEXACT', 'Frame start falls between whole file counts.');
+        return fileTime(time.clock, parts[0], timescale);
+    }
     function toOtioFileTime(position) {
         var time = fileTime(position.clock, position.count, position.timescale);
         if (cmp(time.count, '9007199254740991') > 0 || cmp(time.timescale, '9007199254740991') > 0)
@@ -352,6 +419,8 @@ var ExactTime = (function () {
         parseTimecodeRate:parseTimecodeRate, exactTime:exactTime, fromMilliseconds:fromMilliseconds,
         snapDecimalSeconds:snapDecimalSeconds, fromPremiereMilliseconds:fromPremiereMilliseconds,
         toPremiereMilliseconds:toPremiereMilliseconds,
+        toRuledMilliseconds:toRuledMilliseconds, fromRuledMilliseconds:fromRuledMilliseconds,
+        fromFrameMilliseconds:fromFrameMilliseconds, snapFileTime:snapFileTime, framesToFileTime:framesToFileTime,
         fromTicks:fromTicks, fromContainingTicks:fromContainingTicks, fromTimecode:fromTimecode, deriveExact:deriveExact,
         fromOtioTime:fromOtioTime, fromOtioRange:fromOtioRange,
         toOtioTime:toOtioTime, toOtioRange:toOtioRange,

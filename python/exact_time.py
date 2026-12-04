@@ -534,3 +534,72 @@ def infer_nominal_rate(text):
     maximum = max(fields) if fields else 0
     guess = {23: 24, 24: 25, 29: 30, 25: 'odd', 59: 60}.get(maximum) if len(fields) >= 30 else None
     return guess, len(fields), maximum
+
+
+_MILLISECOND_RULES = ('floored-start', 'first-inside')
+
+
+def toRuledMilliseconds(time, rule=None):
+    if rule not in _MILLISECOND_RULES:
+        _entry_refused('INVALID_INPUT', 'Expected a floored-start or first-inside rule.')
+    if not isinstance(time, dict) or time.get('unit') != 'video-frame':
+        _entry_refused('INVALID_INPUT', 'Expected an exact video frame.')
+    rate = time['rate']
+    lower, remainder = divmod(time['frames'] * _premiere_scale(rate), rate['num'])
+    ms = lower + (rule == 'first-inside' and remainder != 0)
+    return dict(milliseconds=str(Decimal(ms)), rule=rule)
+
+
+def _read_frame_millisecond(clock, ms, rate, rule=None):
+    value = natural(ms)
+    rate = _entry_rate(rate)
+    num = rate['num']
+    step = _premiere_scale(rate) if rule else 1000 * rate['den']
+    if rule is None and 2 * num > step:
+        _entry_refused('INVALID_RATE', 'A bare frame millisecond requires at most 500 fps.')
+    # Compare distances to the two surrounding starts in units of 1/num ms.
+    frame, after = divmod(value * num, step)
+    if after == 0:
+        side = 'exact'
+    elif rule != 'floored-start' and after < num:
+        side = 'first-inside'
+    elif rule != 'first-inside' and step - after < num:
+        side = 'floored-start'
+        frame += 1
+    else:
+        _entry_refused('UNREPRESENTABLE', 'No frame start matches this millisecond under the requested rule.')
+    return _entry_frame(clock, frame, rate), side
+
+
+def fromRuledMilliseconds(clock, value, rate):
+    if not isinstance(value, dict) or value.keys() != {'milliseconds', 'rule'} or value['rule'] not in _MILLISECOND_RULES:
+        _entry_refused('INVALID_INPUT', 'Expected exactly milliseconds as whole-number text and a known rule.')
+    time, _ = _read_frame_millisecond(clock, value['milliseconds'], rate, value['rule'])
+    return time
+
+
+def fromFrameMilliseconds(clock, ms, rate):
+    time, rule = _read_frame_millisecond(clock, ms, rate)
+    return dict(time, rule=rule)
+
+
+def snapFileTime(position, rate, edge=None):
+    if edge not in ('start', 'end', 'instant'):
+        _entry_refused('INVALID_INPUT', 'Expected a start, end or instant edge.')
+    time = fileTimeToFrames(position, rate, edge)
+    start = Fraction(time['frames'] * time['rate']['den'], time['rate']['num'])
+    movement = start - Fraction(natural(position['count']), natural(position['timescale']))
+    return dict(time, edge=edge, moved=bool(movement),
+                movement=dict(numerator=movement.numerator, denominator=movement.denominator))
+
+
+def framesToFileTime(time, timescale):
+    if not isinstance(time, dict) or time.get('unit') != 'video-frame':
+        _entry_refused('INVALID_INPUT', 'Expected an exact video frame.')
+    scale = natural(timescale)
+    if not scale:
+        _entry_refused('INVALID_INPUT', 'The file timescale must be positive.')
+    count, remainder = divmod(time['frames'] * time['rate']['den'] * scale, time['rate']['num'])
+    if remainder:
+        _entry_refused('INEXACT', 'Frame start falls between whole file counts.')
+    return fileTime(time['clock'], str(Decimal(count)), timescale)
